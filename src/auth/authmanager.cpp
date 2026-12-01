@@ -19,8 +19,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QDirIterator>
-#include <pwd.h>
-#include <unistd.h>
+#include <QTemporaryDir>
 
 static const char kAuthBase[] = "https://secure.soundcloud.com";
 static const char kApiBase[] = "https://api.soundcloud.com";
@@ -299,171 +298,6 @@ void AuthManager::login()
     startPkceLogin();
 }
 
-// Rolling 24-bit hash used by SoundCloud's web-auth sign-in (from yt-dlp reference)
-QString AuthManager::signPassword(const QString &user, const QString &password, const QString &clientId)
-{
-    Q_UNUSED(password)
-    const int a = 33, i = 1, s = 440123, w = 117, u = 1800000, l = 1042, b = 37, k = 37;
-    const QString n = QStringLiteral("0763ed7314c69015fd4a0dc16bbf4b90");
-    const QString y = QStringLiteral("8");
-    const QString ua = QStringLiteral(
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) Chrome/84.0.4147.105 Safari/537.36");
-    const QString d = QStringLiteral("%1-%2-%3-%4-%5-%6-%7-%8")
-            .arg(a).arg(i).arg(s).arg(w).arg(u).arg(l).arg(b).arg(k);
-    const QString h = n + y + d + ua + user + clientId + d + n;
-
-    quint32 m = 8011470;
-    for (int f = 0; f < h.size(); ++f) {
-        m = (m >> 1) + ((1 & m) << 23);
-        m += h.at(f).unicode();
-        m &= 16777215;
-    }
-    return QStringLiteral("%1:%2:%3:%4").arg(y).arg(d)
-            .arg(m, 0, 16).arg(5);
-}
-
-void AuthManager::loginWithPassword(const QString &email, const QString &password)
-{
-    if (!hasCredentials() && m_settings->clientId().isEmpty()) {
-        // still try with whatever client_id ApiClient discovered via settings
-    }
-    const QString clientId = m_settings->clientId();
-    if (clientId.isEmpty()) {
-        emit loginFailed(tr("No client id — try again after charts load"));
-        return;
-    }
-    if (email.isEmpty() || password.isEmpty()) {
-        emit loginFailed(tr("Enter email and password"));
-        return;
-    }
-
-    setBusy(true);
-
-    // device_id: 4 blocks of 6 digits
-    QString deviceId;
-    for (int b = 0; b < 4; ++b) {
-        if (b) deviceId += QLatin1Char('-');
-        for (int j = 0; j < 6; ++j)
-            deviceId += QString::number(QDateTime::currentMSecsSinceEpoch() % 10);
-    }
-
-    QJsonObject creds;
-    creds.insert(QStringLiteral("identifier"), email);
-    creds.insert(QStringLiteral("password"), password);
-
-    QJsonObject payload;
-    payload.insert(QStringLiteral("client_id"), clientId);
-    payload.insert(QStringLiteral("recaptcha_pubkey"), QStringLiteral("null"));
-    payload.insert(QStringLiteral("recaptcha_response"), QStringLiteral("null"));
-    payload.insert(QStringLiteral("credentials"), creds);
-    payload.insert(QStringLiteral("signature"), signPassword(email, password, clientId));
-    payload.insert(QStringLiteral("device_id"), deviceId);
-    payload.insert(QStringLiteral("user_agent"),
-                   QStringLiteral("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                                  "AppleWebKit/537.36 (KHTML, like Gecko) "
-                                  "Chrome/84.0.4147.105 Safari/537.36"));
-
-    QNetworkRequest req(QUrl(QStringLiteral(
-        "https://api-auth.soundcloud.com/web-auth/sign-in/password?client_id=%1").arg(clientId)));
-    req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
-    req.setRawHeader("Accept", "application/json");
-
-    if (m_pending) {
-        m_pending->disconnect(this);
-        m_pending->abort();
-    }
-    m_pending = m_nam.post(req, QJsonDocument(payload).toJson(QJsonDocument::Compact));
-    connect(m_pending, &QNetworkReply::finished, this, &AuthManager::onPasswordReply);
-}
-
-void AuthManager::onPasswordReply()
-{
-    QNetworkReply *reply = qobject_cast<QNetworkReply *>(sender());
-    if (!reply)
-        return;
-    reply->deleteLater();
-    if (reply == m_pending)
-        m_pending = nullptr;
-    setBusy(false);
-
-    const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-    const QByteArray body = reply->readAll();
-
-    if (status < 200 || status >= 300) {
-        const QString msg = tr("Sign-in failed (%1)").arg(status);
-        qWarning() << "AuthManager password login:" << status << body.left(200);
-        emit loginFailed(msg);
-        return;
-    }
-
-    const QJsonObject root = QJsonDocument::fromJson(body).object();
-    const QJsonObject session = root.value(QStringLiteral("session")).toObject();
-    const QString token = session.value(QStringLiteral("access_token")).toString();
-    if (token.isEmpty()) {
-        emit loginFailed(tr("No access token in response"));
-        return;
-    }
-
-    m_accessToken = token;
-    m_mode = ModeUser;
-    m_loggedIn = true;
-    const int expiresIn = session.value(QStringLiteral("expires_in")).toInt(3600);
-    m_expiresAt = QDateTime::currentMSecsSinceEpoch() + qint64(expiresIn) * 1000;
-
-    TokenStore::Token t;
-    t.accessToken = m_accessToken;
-    t.refreshToken = session.value(QStringLiteral("refresh_token")).toString();
-    t.expiresAt = m_expiresAt;
-    t.tokenType = QStringLiteral("OAuth");
-    t.mode = QStringLiteral("user");
-    m_store->save(t);
-
-    emit authStateChanged();
-    emit loginSucceeded();
-    emit tokenReady(m_accessToken);
-}
-
-static QString realHome()
-{
-    // Sailjail sandbox redirects HomeLocation; use the actual account home
-    struct passwd *pw = getpwuid(getuid());
-    if (pw && pw->pw_dir && pw->pw_dir[0])
-        return QString::fromLocal8Bit(pw->pw_dir);
-    return QStandardPaths::writableLocation(QStandardPaths::HomeLocation);
-}
-
-static QStringList cookieDbCandidates()
-{
-    QStringList roots;
-    const QString home = realHome();
-    roots << home + QStringLiteral("/.org.sailfishos/browser/.mozilla")
-          << home + QStringLiteral("/.cache/org.sailfishos/browser/.mozilla")
-          << home + QStringLiteral("/.local/share/org.sailfishos/browser/.mozilla")
-          << home + QStringLiteral("/.mozilla/mozembed")
-          << home + QStringLiteral("/.mozilla")
-          << QStringLiteral("/home/defaultuser/.cache/org.sailfishos/browser/.mozilla")
-          << QStringLiteral("/home/defaultuser/.local/share/org.sailfishos/browser/.mozilla")
-          << QStringLiteral("/home/defaultuser/.org.sailfishos/browser/.mozilla")
-          << QStringLiteral("/home/nemo/.cache/org.sailfishos/browser/.mozilla")
-          << QStringLiteral("/home/nemo/.local/share/org.sailfishos/browser/.mozilla")
-          << QStringLiteral("/home/nemo/.org.sailfishos/browser/.mozilla")
-          << QStringLiteral("/home/nemo/.mozilla/mozembed");
-    QStringList dbs;
-    for (const QString &root : roots) {
-        if (!QDir(root).exists())
-            continue;
-        QDirIterator it(root, QStringList() << QStringLiteral("cookies.sqlite"),
-                        QDir::Files, QDirIterator::Subdirectories);
-        while (it.hasNext())
-            dbs.append(it.next());
-        const QString direct = root + QStringLiteral("/cookies.sqlite");
-        if (QFile::exists(direct) && !dbs.contains(direct))
-            dbs.append(direct);
-    }
-    return dbs;
-}
-
 static QString queryOauthToken(const QString &dbPath)
 {
     static bool s_sqlWarned = false;
@@ -475,11 +309,14 @@ static QString queryOauthToken(const QString &dbPath)
         return QString();
     }
 
-    // SQLite may be in WAL mode — copy main db + wal/shm so we see recent cookies
-    const QString tmpBase = QDir::tempPath() + QStringLiteral("/soundsail-cookies.sqlite");
-    QFile::remove(tmpBase);
-    QFile::remove(tmpBase + QStringLiteral("-wal"));
-    QFile::remove(tmpBase + QStringLiteral("-shm"));
+    // SQLite may be in WAL mode — copy main db + wal/shm so we see recent cookies.
+    // The copy holds live session cookies, so it goes into a fresh private
+    // (0700, randomly named) directory instead of a fixed name in /tmp, and is
+    // removed together with that directory when this function returns.
+    QTemporaryDir tmpDir(QDir::tempPath() + QStringLiteral("/soundsail-XXXXXX"));
+    if (!tmpDir.isValid())
+        return QString();
+    const QString tmpBase = tmpDir.path() + QStringLiteral("/cookies.sqlite");
     if (!QFile::copy(dbPath, tmpBase))
         return QString();
     QFile::setPermissions(tmpBase, QFile::ReadOwner | QFile::WriteOwner);
@@ -487,8 +324,10 @@ static QString queryOauthToken(const QString &dbPath)
     QFile::copy(dbPath + QStringLiteral("-shm"), tmpBase + QStringLiteral("-shm"));
 
     QString token;
+    const QString connName = QStringLiteral("soundsail-cookies");
     {
-        const QString connName = QStringLiteral("soundsail-cookies");
+        // db/q must be destroyed before removeDatabase(), otherwise Qt warns
+        // "connection is still in use" on every harvest poll
         QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connName);
         db.setDatabaseName(tmpBase);
         db.setConnectOptions(QStringLiteral("QSQLITE_OPEN_READONLY"));
@@ -518,35 +357,9 @@ static QString queryOauthToken(const QString &dbPath)
             }
             db.close();
         }
-        QSqlDatabase::removeDatabase(connName);
     }
-    QFile::remove(tmpBase);
-    QFile::remove(tmpBase + QStringLiteral("-wal"));
-    QFile::remove(tmpBase + QStringLiteral("-shm"));
+    QSqlDatabase::removeDatabase(connName);
     return token;
-}
-
-void AuthManager::importBrowserCookies()
-{
-    const QStringList dbs = cookieDbCandidates();
-    if (dbs.isEmpty()) {
-        emit loginFailed(tr("No browser cookie database found. Open soundcloud.com in the Sailfish browser and sign in first."));
-        return;
-    }
-
-    QString token;
-    for (const QString &dbPath : dbs) {
-        token = queryOauthToken(dbPath);
-        if (!token.isEmpty())
-            break;
-    }
-
-    if (token.isEmpty()) {
-        emit loginFailed(tr("No SoundCloud login cookie found in the browser (%1 databases checked). Sign in at soundcloud.com in the Sailfish browser, then try again.")
-                         .arg(dbs.size()));
-        return;
-    }
-    loginWithToken(token);
 }
 
 static QStringList webProfileRoots()
@@ -554,11 +367,15 @@ static QStringList webProfileRoots()
     // Sailfish.WebView initializes its Gecko profile from a QStandardPaths
     // location (CacheLocation in current/older plugin versions; be tolerant
     // and also cover DataLocation variants).
+    //
+    // Only app-specific locations: GenericCacheLocation is the shared ~/.cache,
+    // and clearWebProfileSession() deletes cookie databases under these roots —
+    // run outside Sailjail (or with a looser profile) that would wipe the
+    // Sailfish browser's and every other app's cookies.
     QStringList roots;
     const QStringList locations = QStringList()
             << QStandardPaths::writableLocation(QStandardPaths::CacheLocation)
-            << QStandardPaths::writableLocation(QStandardPaths::DataLocation)
-            << QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation);
+            << QStandardPaths::writableLocation(QStandardPaths::DataLocation);
     for (const QString &loc : locations) {
         if (!loc.isEmpty() && !roots.contains(loc))
             roots.append(loc);
@@ -731,6 +548,9 @@ void AuthManager::onTokenVerifyReply()
     m_userId.clear();
     m_settings->setUserId(QString());
     m_store->clear(QStringLiteral("user"));
+    // loginWithToken() already handed the token to ApiClient via tokenReady;
+    // revoke it there too, otherwise later requests keep sending it.
+    emit tokenFailed(QStringLiteral("token rejected"));
     emit authStateChanged();
     emit loginFailed(tr("Token rejected (%1) — copy oauth_token from soundcloud.com cookies").arg(status));
 }
@@ -745,6 +565,17 @@ void AuthManager::cancelLogin()
 
 void AuthManager::logout()
 {
+    // drop any in-flight verify/refresh so its reply can't log us back in
+    if (m_pending) {
+        m_pending->disconnect(this);
+        m_pending->abort();
+        m_pending->deleteLater();
+        m_pending = nullptr;
+    }
+    m_ensurePending = false;
+    m_pendingToken.clear();
+    setBusy(false);
+
     m_loggedIn = false;
     m_mode = ModeNone;
     m_accessToken.clear();
@@ -756,6 +587,12 @@ void AuthManager::logout()
     m_lastRejectedHarvest.clear();
     m_sessionCheckPending = false;
     m_store->clear(QStringLiteral("user"));
+    // Without this the next visit to the sign-in page re-harvests the still
+    // valid oauth_token cookie and silently logs the same account back in.
+    // (QML also asks the running Gecko engine to drop its in-memory cookies.)
+    clearWebProfileSession();
+    // make ApiClient stop sending the old user token right away
+    emit tokenFailed(QStringLiteral("signed out"));
     emit authStateChanged();
     // re-mint anonymous token for continued browsing
     mintClientCredentials();
@@ -820,8 +657,9 @@ void AuthManager::onSessionCheckReply()
         m_accessToken.clear();
         m_userName.clear();
         m_userId.clear();
-    m_settings->setUserId(QString());
+        m_settings->setUserId(QString());
         m_store->clear(QStringLiteral("user"));
+        emit tokenFailed(QStringLiteral("session expired"));
         emit authStateChanged();
         importOwnWebProfileCookies();
         QTimer::singleShot(3000, this, [this]() {

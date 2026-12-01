@@ -35,15 +35,14 @@ public:
     // Returns a usable access token (mints/refreshes as needed). Empty on failure.
     Q_INVOKABLE void ensureToken();
     Q_INVOKABLE void login();
-    Q_INVOKABLE void loginWithPassword(const QString &email, const QString &password);
     Q_INVOKABLE void loginWithToken(const QString &token);
-    Q_INVOKABLE void importBrowserCookies();
     // Harvests oauth_token from this app's own Sailfish WebView profile
     // (CacheLocation, written by Sailfish.WebView). Silent when not found —
     // intended to be polled while the in-app sign-in page is open.
     Q_INVOKABLE void importOwnWebProfileCookies();
-    // Deletes the embedded browser's cookie/session files on disk.
-    // Returns how many files/dirs were removed.
+    // Deletes the embedded browser's cookie/session files on disk, limited to
+    // this app's own cache/data directories. Returns how many files/dirs were removed.
+    // logout() calls this too, so signing out really ends the web session.
     Q_INVOKABLE int clearWebProfileSession();
     Q_INVOKABLE void logout();
     Q_INVOKABLE void cancelLogin();
@@ -69,7 +68,6 @@ signals:
 
 private slots:
     void onTokenReply();
-    void onPasswordReply();
     void onTokenVerifyReply();
     void onSessionCheckReply();
     void onAuthorizeFinished();
@@ -82,7 +80,6 @@ private:
     void exchangeCode(const QString &code);
     void applyToken(const QJsonObject &json, const QString &mode);
     void startPkceLogin();
-    static QString signPassword(const QString &user, const QString &password, const QString &clientId);
     QNetworkRequest tokenRequest() const;
     void postToken(const QUrlQuery &form);
 
