@@ -4,6 +4,34 @@
 
 #include <QJsonObject>
 #include <QDebug>
+#include <QSet>
+
+namespace {
+// Drop repeated tracks/playlists, keeping the first occurrence. /mixed-selections
+// repeats items across and within sections ("Recently Played" has one entry per
+// play), and the stream can repeat what the shelf already shows.
+QVariantList dedupeByUrn(const QVariantList &items)
+{
+    QVariantList out;
+    QSet<QString> seen;
+    for (const QVariant &v : items) {
+        const QVariantMap m = v.toMap();
+        QString key = m.value(QStringLiteral("urn")).toString();
+        if (key.isEmpty()) {
+            const qint64 id = qint64(m.value(QStringLiteral("id")).toDouble());
+            if (id > 0)
+                key = m.value(QStringLiteral("kind")).toString() + QLatin1Char(':') + QString::number(id);
+        }
+        if (!key.isEmpty()) {
+            if (seen.contains(key))
+                continue;
+            seen.insert(key);
+        }
+        out.append(v);
+    }
+    return out;
+}
+}
 
 TrackModel::TrackModel(ApiClient *api, QObject *parent)
     : QAbstractListModel(parent)
@@ -304,7 +332,7 @@ void TrackModel::onList(const QString &tag, const QVariantList &items, const QSt
     // first Home page: shelf of mixes above the feed
     if (m_lastKind == QLatin1String("home") && !m_appendMode) {
         if (!m_homeMixes.isEmpty()) {
-            use = m_homeMixes + use;
+            use = dedupeByUrn(m_homeMixes + use);
             m_homeMixes.clear();
         }
         // artwork-less mix tiles (shelf AND feed) get 2x2 cover mosaics
@@ -432,7 +460,7 @@ void TrackModel::onSuccess(const QString &tag, const QVariantMap &data)
     // /mixed-selections → "Made for you" shelf (system playlists / mixes)
     if (kind == QLatin1String("home-mixes")) {
         const QJsonObject root = QJsonObject::fromVariantMap(data);
-        m_homeMixes = JsonParser::parseCollection(root);
+        m_homeMixes = dedupeByUrn(JsonParser::parseCollection(root));
         requestHomeFeed();
         return;
     }
