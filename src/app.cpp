@@ -42,6 +42,8 @@ AppController::AppController(QObject *parent)
         m_api->setPublicClientId(id);
     });
     connect(m_api, &ApiClient::unauthorized, this, [this, resolver]() {
+        // an expired one-hour web token also shows up as 401
+        m_auth->refreshIfStale();
         resolver->reset();
         resolver->resolve();
     });

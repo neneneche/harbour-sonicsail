@@ -35,9 +35,12 @@ void TokenStore::writeAll(const QJsonObject &obj) const
     QSaveFile f(filePath());
     if (!f.open(QIODevice::WriteOnly))
         return;
+    // Restrict the temp file *before* the tokens are written and it is renamed
+    // into place, so there is no window where tokens.json is world-readable.
+    f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
     f.write(QJsonDocument(obj).toJson(QJsonDocument::Compact));
     f.commit();
-    // best-effort 0600
+    // belt and braces for files created by older versions
     QFile::setPermissions(filePath(), QFileDevice::ReadOwner | QFileDevice::WriteOwner);
 }
 

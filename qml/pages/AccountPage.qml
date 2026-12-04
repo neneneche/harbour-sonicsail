@@ -1,5 +1,6 @@
 import QtQuick 2.0
 import Sailfish.Silica 1.0
+import Sailfish.WebEngine 1.0
 
 Page {
     id: accountPage
@@ -105,6 +106,9 @@ Page {
                 visible: auth.loggedIn
                 text: qsTr("Sign out")
                 onClicked: {
+                    // drop the running engine's in-memory cookies as well;
+                    // logout() wipes the on-disk profile
+                    WebEngine.notifyObservers("clear-private-data", "cookies-and-site-data")
                     auth.logout()
                     settings.notify(qsTr("Signed out"))
                     // straight back to sign-in so another account can be used

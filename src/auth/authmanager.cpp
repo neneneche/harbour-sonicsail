@@ -19,11 +19,33 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QDirIterator>
-#include <pwd.h>
-#include <unistd.h>
+#include <QTemporaryDir>
 
 static const char kAuthBase[] = "https://secure.soundcloud.com";
 static const char kApiBase[] = "https://api.soundcloud.com";
+static const qint64 kRefreshMarginMs = 5 * 60 * 1000;   // renew 5 min before expiry
+static const char kBrowserUa[] =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+
+// SoundCloud's web oauth_token is now a JWT that is valid for one hour.
+// Returns its payload, or an empty object for older opaque tokens.
+static QJsonObject jwtPayload(const QString &token)
+{
+    const QStringList parts = token.split(QLatin1Char('.'));
+    if (parts.size() != 3)
+        return QJsonObject();
+    const QByteArray raw = QByteArray::fromBase64(parts.at(1).toLatin1(),
+                                                  QByteArray::Base64UrlEncoding);
+    return QJsonDocument::fromJson(raw).object();
+}
+
+// Expiry of a JWT access token in epoch ms, 0 when unknown.
+static qint64 jwtExpiryMs(const QString &token)
+{
+    const double exp = jwtPayload(token).value(QStringLiteral("exp")).toDouble();
+    return exp > 0 ? qint64(exp) * 1000 : 0;
+}
 
 AuthManager::AuthManager(Settings *settings, QObject *parent)
     : QObject(parent)
@@ -32,27 +54,27 @@ AuthManager::AuthManager(Settings *settings, QObject *parent)
     , m_redirectUri(QStringLiteral("http://localhost:8080/oauth/callback"))
 {
     // Restore cached user token if present
+    m_refreshTimer = new QTimer(this);
+    m_refreshTimer->setSingleShot(true);
+    connect(m_refreshTimer, &QTimer::timeout, this, &AuthManager::refreshWebToken);
+
     const TokenStore::Token user = m_store->load(QStringLiteral("user"));
-    if (user.isValid(QDateTime::currentMSecsSinceEpoch())) {
+    if (!user.accessToken.isEmpty()) {
+        const qint64 now = QDateTime::currentMSecsSinceEpoch();
         m_mode = ModeUser;
         m_accessToken = user.accessToken;
         m_refreshToken = user.refreshToken;
-        m_expiresAt = user.expiresAt;
+        // A JWT carries its real expiry. Older opaque web tokens are often
+        // long-lived, so keep them for another day and let /me decide.
+        const qint64 jwtExp = jwtExpiryMs(user.accessToken);
+        if (jwtExp > 0)
+            m_expiresAt = jwtExp;
+        else if (user.isValid(now))
+            m_expiresAt = user.expiresAt;
+        else
+            m_expiresAt = now + qint64(24) * 3600 * 1000;
         m_loggedIn = true;
         // re-apply to ApiClient after connections are wired (AppController)
-        QTimer::singleShot(0, this, [this]() {
-            emit tokenReady(m_accessToken);
-            emit authStateChanged();
-        });
-    } else if (!user.accessToken.isEmpty()) {
-        // token exists but marked expired — keep it for web oauth tokens (often long-lived)
-        m_mode = ModeUser;
-        m_accessToken = user.accessToken;
-        m_expiresAt = QDateTime::currentMSecsSinceEpoch() + qint64(24) * 3600 * 1000;
-        m_loggedIn = true;
-        TokenStore::Token t = user;
-        t.expiresAt = m_expiresAt;
-        m_store->save(t);
         QTimer::singleShot(0, this, [this]() {
             emit tokenReady(m_accessToken);
             emit authStateChanged();
@@ -299,172 +321,7 @@ void AuthManager::login()
     startPkceLogin();
 }
 
-// Rolling 24-bit hash used by SoundCloud's web-auth sign-in (from yt-dlp reference)
-QString AuthManager::signPassword(const QString &user, const QString &password, const QString &clientId)
-{
-    Q_UNUSED(password)
-    const int a = 33, i = 1, s = 440123, w = 117, u = 1800000, l = 1042, b = 37, k = 37;
-    const QString n = QStringLiteral("0763ed7314c69015fd4a0dc16bbf4b90");
-    const QString y = QStringLiteral("8");
-    const QString ua = QStringLiteral(
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) Chrome/84.0.4147.105 Safari/537.36");
-    const QString d = QStringLiteral("%1-%2-%3-%4-%5-%6-%7-%8")
-            .arg(a).arg(i).arg(s).arg(w).arg(u).arg(l).arg(b).arg(k);
-    const QString h = n + y + d + ua + user + clientId + d + n;
-
-    quint32 m = 8011470;
-    for (int f = 0; f < h.size(); ++f) {
-        m = (m >> 1) + ((1 & m) << 23);
-        m += h.at(f).unicode();
-        m &= 16777215;
-    }
-    return QStringLiteral("%1:%2:%3:%4").arg(y).arg(d)
-            .arg(m, 0, 16).arg(5);
-}
-
-void AuthManager::loginWithPassword(const QString &email, const QString &password)
-{
-    if (!hasCredentials() && m_settings->clientId().isEmpty()) {
-        // still try with whatever client_id ApiClient discovered via settings
-    }
-    const QString clientId = m_settings->clientId();
-    if (clientId.isEmpty()) {
-        emit loginFailed(tr("No client id — try again after charts load"));
-        return;
-    }
-    if (email.isEmpty() || password.isEmpty()) {
-        emit loginFailed(tr("Enter email and password"));
-        return;
-    }
-
-    setBusy(true);
-
-    // device_id: 4 blocks of 6 digits
-    QString deviceId;
-    for (int b = 0; b < 4; ++b) {
-        if (b) deviceId += QLatin1Char('-');
-        for (int j = 0; j < 6; ++j)
-            deviceId += QString::number(QDateTime::currentMSecsSinceEpoch() % 10);
-    }
-
-    QJsonObject creds;
-    creds.insert(QStringLiteral("identifier"), email);
-    creds.insert(QStringLiteral("password"), password);
-
-    QJsonObject payload;
-    payload.insert(QStringLiteral("client_id"), clientId);
-    payload.insert(QStringLiteral("recaptcha_pubkey"), QStringLiteral("null"));
-    payload.insert(QStringLiteral("recaptcha_response"), QStringLiteral("null"));
-    payload.insert(QStringLiteral("credentials"), creds);
-    payload.insert(QStringLiteral("signature"), signPassword(email, password, clientId));
-    payload.insert(QStringLiteral("device_id"), deviceId);
-    payload.insert(QStringLiteral("user_agent"),
-                   QStringLiteral("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                                  "AppleWebKit/537.36 (KHTML, like Gecko) "
-                                  "Chrome/84.0.4147.105 Safari/537.36"));
-
-    QNetworkRequest req(QUrl(QStringLiteral(
-        "https://api-auth.soundcloud.com/web-auth/sign-in/password?client_id=%1").arg(clientId)));
-    req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
-    req.setRawHeader("Accept", "application/json");
-
-    if (m_pending) {
-        m_pending->disconnect(this);
-        m_pending->abort();
-    }
-    m_pending = m_nam.post(req, QJsonDocument(payload).toJson(QJsonDocument::Compact));
-    connect(m_pending, &QNetworkReply::finished, this, &AuthManager::onPasswordReply);
-}
-
-void AuthManager::onPasswordReply()
-{
-    QNetworkReply *reply = qobject_cast<QNetworkReply *>(sender());
-    if (!reply)
-        return;
-    reply->deleteLater();
-    if (reply == m_pending)
-        m_pending = nullptr;
-    setBusy(false);
-
-    const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-    const QByteArray body = reply->readAll();
-
-    if (status < 200 || status >= 300) {
-        const QString msg = tr("Sign-in failed (%1)").arg(status);
-        qWarning() << "AuthManager password login:" << status << body.left(200);
-        emit loginFailed(msg);
-        return;
-    }
-
-    const QJsonObject root = QJsonDocument::fromJson(body).object();
-    const QJsonObject session = root.value(QStringLiteral("session")).toObject();
-    const QString token = session.value(QStringLiteral("access_token")).toString();
-    if (token.isEmpty()) {
-        emit loginFailed(tr("No access token in response"));
-        return;
-    }
-
-    m_accessToken = token;
-    m_mode = ModeUser;
-    m_loggedIn = true;
-    const int expiresIn = session.value(QStringLiteral("expires_in")).toInt(3600);
-    m_expiresAt = QDateTime::currentMSecsSinceEpoch() + qint64(expiresIn) * 1000;
-
-    TokenStore::Token t;
-    t.accessToken = m_accessToken;
-    t.refreshToken = session.value(QStringLiteral("refresh_token")).toString();
-    t.expiresAt = m_expiresAt;
-    t.tokenType = QStringLiteral("OAuth");
-    t.mode = QStringLiteral("user");
-    m_store->save(t);
-
-    emit authStateChanged();
-    emit loginSucceeded();
-    emit tokenReady(m_accessToken);
-}
-
-static QString realHome()
-{
-    // Sailjail sandbox redirects HomeLocation; use the actual account home
-    struct passwd *pw = getpwuid(getuid());
-    if (pw && pw->pw_dir && pw->pw_dir[0])
-        return QString::fromLocal8Bit(pw->pw_dir);
-    return QStandardPaths::writableLocation(QStandardPaths::HomeLocation);
-}
-
-static QStringList cookieDbCandidates()
-{
-    QStringList roots;
-    const QString home = realHome();
-    roots << home + QStringLiteral("/.org.sailfishos/browser/.mozilla")
-          << home + QStringLiteral("/.cache/org.sailfishos/browser/.mozilla")
-          << home + QStringLiteral("/.local/share/org.sailfishos/browser/.mozilla")
-          << home + QStringLiteral("/.mozilla/mozembed")
-          << home + QStringLiteral("/.mozilla")
-          << QStringLiteral("/home/defaultuser/.cache/org.sailfishos/browser/.mozilla")
-          << QStringLiteral("/home/defaultuser/.local/share/org.sailfishos/browser/.mozilla")
-          << QStringLiteral("/home/defaultuser/.org.sailfishos/browser/.mozilla")
-          << QStringLiteral("/home/nemo/.cache/org.sailfishos/browser/.mozilla")
-          << QStringLiteral("/home/nemo/.local/share/org.sailfishos/browser/.mozilla")
-          << QStringLiteral("/home/nemo/.org.sailfishos/browser/.mozilla")
-          << QStringLiteral("/home/nemo/.mozilla/mozembed");
-    QStringList dbs;
-    for (const QString &root : roots) {
-        if (!QDir(root).exists())
-            continue;
-        QDirIterator it(root, QStringList() << QStringLiteral("cookies.sqlite"),
-                        QDir::Files, QDirIterator::Subdirectories);
-        while (it.hasNext())
-            dbs.append(it.next());
-        const QString direct = root + QStringLiteral("/cookies.sqlite");
-        if (QFile::exists(direct) && !dbs.contains(direct))
-            dbs.append(direct);
-    }
-    return dbs;
-}
-
-static QString queryOauthToken(const QString &dbPath)
+static QString queryOauthToken(const QString &dbPath, QString *refreshToken = nullptr)
 {
     static bool s_sqlWarned = false;
     if (!QSqlDatabase::isDriverAvailable(QStringLiteral("QSQLITE"))) {
@@ -475,11 +332,14 @@ static QString queryOauthToken(const QString &dbPath)
         return QString();
     }
 
-    // SQLite may be in WAL mode — copy main db + wal/shm so we see recent cookies
-    const QString tmpBase = QDir::tempPath() + QStringLiteral("/soundsail-cookies.sqlite");
-    QFile::remove(tmpBase);
-    QFile::remove(tmpBase + QStringLiteral("-wal"));
-    QFile::remove(tmpBase + QStringLiteral("-shm"));
+    // SQLite may be in WAL mode — copy main db + wal/shm so we see recent cookies.
+    // The copy holds live session cookies, so it goes into a fresh private
+    // (0700, randomly named) directory instead of a fixed name in /tmp, and is
+    // removed together with that directory when this function returns.
+    QTemporaryDir tmpDir(QDir::tempPath() + QStringLiteral("/soundsail-XXXXXX"));
+    if (!tmpDir.isValid())
+        return QString();
+    const QString tmpBase = tmpDir.path() + QStringLiteral("/cookies.sqlite");
     if (!QFile::copy(dbPath, tmpBase))
         return QString();
     QFile::setPermissions(tmpBase, QFile::ReadOwner | QFile::WriteOwner);
@@ -487,8 +347,10 @@ static QString queryOauthToken(const QString &dbPath)
     QFile::copy(dbPath + QStringLiteral("-shm"), tmpBase + QStringLiteral("-shm"));
 
     QString token;
+    const QString connName = QStringLiteral("soundsail-cookies");
     {
-        const QString connName = QStringLiteral("soundsail-cookies");
+        // db/q must be destroyed before removeDatabase(), otherwise Qt warns
+        // "connection is still in use" on every harvest poll
         QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connName);
         db.setDatabaseName(tmpBase);
         db.setConnectOptions(QStringLiteral("QSQLITE_OPEN_READONLY"));
@@ -499,6 +361,14 @@ static QString queryOauthToken(const QString &dbPath)
                     "AND (host LIKE '%soundcloud.com') "
                     "ORDER BY LENGTH(host) DESC LIMIT 1")) && q.next()) {
                 token = q.value(0).toString();
+            }
+            // HttpOnly, so only the cookie database has it; lets us renew the
+            // one-hour access token without another sign-in
+            if (refreshToken && q.exec(QStringLiteral(
+                    "SELECT value FROM moz_cookies WHERE name = 'oauth_refresh_token' "
+                    "AND (host LIKE '%soundcloud.com') "
+                    "ORDER BY LENGTH(host) DESC LIMIT 1")) && q.next()) {
+                *refreshToken = q.value(0).toString();
             }
             if (token.isEmpty()) {
                 // fallback: any cookie value that looks like a long token on soundcloud
@@ -518,35 +388,9 @@ static QString queryOauthToken(const QString &dbPath)
             }
             db.close();
         }
-        QSqlDatabase::removeDatabase(connName);
     }
-    QFile::remove(tmpBase);
-    QFile::remove(tmpBase + QStringLiteral("-wal"));
-    QFile::remove(tmpBase + QStringLiteral("-shm"));
+    QSqlDatabase::removeDatabase(connName);
     return token;
-}
-
-void AuthManager::importBrowserCookies()
-{
-    const QStringList dbs = cookieDbCandidates();
-    if (dbs.isEmpty()) {
-        emit loginFailed(tr("No browser cookie database found. Open soundcloud.com in the Sailfish browser and sign in first."));
-        return;
-    }
-
-    QString token;
-    for (const QString &dbPath : dbs) {
-        token = queryOauthToken(dbPath);
-        if (!token.isEmpty())
-            break;
-    }
-
-    if (token.isEmpty()) {
-        emit loginFailed(tr("No SoundCloud login cookie found in the browser (%1 databases checked). Sign in at soundcloud.com in the Sailfish browser, then try again.")
-                         .arg(dbs.size()));
-        return;
-    }
-    loginWithToken(token);
 }
 
 static QStringList webProfileRoots()
@@ -554,11 +398,15 @@ static QStringList webProfileRoots()
     // Sailfish.WebView initializes its Gecko profile from a QStandardPaths
     // location (CacheLocation in current/older plugin versions; be tolerant
     // and also cover DataLocation variants).
+    //
+    // Only app-specific locations: GenericCacheLocation is the shared ~/.cache,
+    // and clearWebProfileSession() deletes cookie databases under these roots —
+    // run outside Sailjail (or with a looser profile) that would wipe the
+    // Sailfish browser's and every other app's cookies.
     QStringList roots;
     const QStringList locations = QStringList()
             << QStandardPaths::writableLocation(QStandardPaths::CacheLocation)
-            << QStandardPaths::writableLocation(QStandardPaths::DataLocation)
-            << QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation);
+            << QStandardPaths::writableLocation(QStandardPaths::DataLocation);
     for (const QString &loc : locations) {
         if (!loc.isEmpty() && !roots.contains(loc))
             roots.append(loc);
@@ -596,10 +444,15 @@ void AuthManager::importOwnWebProfileCookies()
     static bool s_loggedEmpty = false;
     const QStringList dbs = ownWebProfileCookieDbs();
     for (const QString &dbPath : dbs) {
-        const QString token = queryOauthToken(dbPath);
-        if (!token.isEmpty() && token != m_lastRejectedHarvest) {
+        QString refresh;
+        const QString token = queryOauthToken(dbPath, &refresh);
+        // An expired token that was already rejected is still worth another try
+        // when a refresh token we have not used yet comes with it.
+        const bool newRefresh = !refresh.isEmpty() && refresh != m_lastTriedRefresh;
+        if (!token.isEmpty() && (token != m_lastRejectedHarvest || newRefresh)) {
             qInfo() << "AuthManager: harvested oauth_token from" << dbPath
-                    << "len" << token.size();
+                    << "len" << token.size() << "refresh token" << !refresh.isEmpty();
+            m_harvestedRefresh = refresh;
             loginWithToken(token);
             return;
         }
@@ -662,13 +515,18 @@ void AuthManager::loginWithToken(const QString &token)
 
     // Store immediately — /connect/session often returns 400 and must not block login
     m_accessToken = trimmed;
+    m_refreshToken = m_harvestedRefresh;   // empty for a pasted token
+    m_harvestedRefresh.clear();
     m_pendingToken.clear();
     m_mode = ModeUser;
     m_loggedIn = true;
-    m_expiresAt = QDateTime::currentMSecsSinceEpoch() + qint64(24) * 3600 * 1000;
+    const qint64 jwtExp = jwtExpiryMs(m_accessToken);
+    m_expiresAt = jwtExp > 0 ? jwtExp
+                             : QDateTime::currentMSecsSinceEpoch() + qint64(24) * 3600 * 1000;
 
     TokenStore::Token t;
     t.accessToken = m_accessToken;
+    t.refreshToken = m_refreshToken;
     t.expiresAt = m_expiresAt;
     t.tokenType = QStringLiteral("OAuth");
     t.mode = QStringLiteral("user");
@@ -677,6 +535,18 @@ void AuthManager::loginWithToken(const QString &token)
     emit tokenReady(m_accessToken);
     emit authStateChanged();
 
+    if (!m_refreshToken.isEmpty()
+            && m_expiresAt - kRefreshMarginMs < QDateTime::currentMSecsSinceEpoch()) {
+        // the web profile still holds an expired one-hour token: renew, then verify
+        m_verifyAfterRefresh = true;
+        refreshWebToken();
+        return;
+    }
+    verifyToken();
+}
+
+void AuthManager::verifyToken()
+{
     // Validate with GET /me (the only check that matters)
     setBusy(true);
     const QString clientId = m_settings->clientId();
@@ -715,6 +585,7 @@ void AuthManager::onTokenVerifyReply()
         m_userName = me.value(QStringLiteral("username")).toString();
         m_userId = QString::number(qint64(me.value(QStringLiteral("id")).toDouble()));
         m_settings->setUserId(m_userId);
+        scheduleWebRefresh();
         // commit state before navigation reacts to loginSucceeded
         emit authStateChanged();
         emit loginSucceeded();
@@ -731,6 +602,9 @@ void AuthManager::onTokenVerifyReply()
     m_userId.clear();
     m_settings->setUserId(QString());
     m_store->clear(QStringLiteral("user"));
+    // loginWithToken() already handed the token to ApiClient via tokenReady;
+    // revoke it there too, otherwise later requests keep sending it.
+    emit tokenFailed(QStringLiteral("token rejected"));
     emit authStateChanged();
     emit loginFailed(tr("Token rejected (%1) — copy oauth_token from soundcloud.com cookies").arg(status));
 }
@@ -745,6 +619,27 @@ void AuthManager::cancelLogin()
 
 void AuthManager::logout()
 {
+    // drop any in-flight verify/refresh so its reply can't log us back in
+    if (m_pending) {
+        m_pending->disconnect(this);
+        m_pending->abort();
+        m_pending->deleteLater();
+        m_pending = nullptr;
+    }
+    m_ensurePending = false;
+    m_pendingToken.clear();
+    m_harvestedRefresh.clear();
+    m_checkAfterRefresh = false;
+    m_verifyAfterRefresh = false;
+    if (m_webRefreshReply) {
+        m_webRefreshReply->disconnect(this);
+        m_webRefreshReply->abort();
+        m_webRefreshReply->deleteLater();
+        m_webRefreshReply = nullptr;
+    }
+    m_refreshTimer->stop();
+    setBusy(false);
+
     m_loggedIn = false;
     m_mode = ModeNone;
     m_accessToken.clear();
@@ -756,6 +651,12 @@ void AuthManager::logout()
     m_lastRejectedHarvest.clear();
     m_sessionCheckPending = false;
     m_store->clear(QStringLiteral("user"));
+    // Without this the next visit to the sign-in page re-harvests the still
+    // valid oauth_token cookie and silently logs the same account back in.
+    // (QML also asks the running Gecko engine to drop its in-memory cookies.)
+    clearWebProfileSession();
+    // make ApiClient stop sending the old user token right away
+    emit tokenFailed(QStringLiteral("signed out"));
     emit authStateChanged();
     // re-mint anonymous token for continued browsing
     mintClientCredentials();
@@ -767,6 +668,22 @@ void AuthManager::refreshSession()
         return;
 
     emit sessionRefreshing();
+    m_checkRefreshTried = false;
+    if (!m_refreshToken.isEmpty()
+            && m_expiresAt - kRefreshMarginMs < QDateTime::currentMSecsSinceEpoch()) {
+        // expired web token: renew it first, then check it with /me
+        m_checkRefreshTried = true;
+        m_checkAfterRefresh = true;
+        refreshWebToken();
+        return;
+    }
+    checkSession();
+}
+
+void AuthManager::checkSession()
+{
+    if (!m_loggedIn || m_accessToken.isEmpty())
+        return;
 
     const QString clientId = m_settings->clientId();
     QNetworkRequest req(QUrl(QStringLiteral(
@@ -808,6 +725,14 @@ void AuthManager::onSessionCheckReply()
         return;
     }
 
+    if (status == 401 && !m_refreshToken.isEmpty() && !m_checkRefreshTried) {
+        // the access token expired early or the clock is off: renew once first
+        m_checkRefreshTried = true;
+        m_checkAfterRefresh = true;
+        refreshWebToken();
+        return;
+    }
+
     if (status == 401) {
         // token genuinely dead — try one silent re-harvest from the web profile.
         // (403 is bot protection, NOT a bad token — never destroy the session on it)
@@ -818,10 +743,13 @@ void AuthManager::onSessionCheckReply()
         m_loggedIn = false;
         m_mode = ModeNone;
         m_accessToken.clear();
+        m_refreshToken.clear();
+        m_refreshTimer->stop();
         m_userName.clear();
         m_userId.clear();
-    m_settings->setUserId(QString());
+        m_settings->setUserId(QString());
         m_store->clear(QStringLiteral("user"));
+        emit tokenFailed(QStringLiteral("session expired"));
         emit authStateChanged();
         importOwnWebProfileCookies();
         QTimer::singleShot(3000, this, [this]() {
@@ -842,6 +770,115 @@ void AuthManager::onSessionCheckReply()
 
     // transient error (network, 5xx, 403 bot-protection) — keep the session
     qWarning() << "AuthManager: session check failed transiently" << status;
+}
+
+void AuthManager::refreshIfStale()
+{
+    if (m_loggedIn && !m_refreshToken.isEmpty()
+            && m_expiresAt - 60000 < QDateTime::currentMSecsSinceEpoch())
+        refreshWebToken();
+}
+
+void AuthManager::scheduleWebRefresh()
+{
+    if (!m_loggedIn || m_refreshToken.isEmpty()) {
+        m_refreshTimer->stop();
+        return;
+    }
+    qint64 delay = m_expiresAt - kRefreshMarginMs - QDateTime::currentMSecsSinceEpoch();
+    delay = qBound(qint64(5000), delay, qint64(24) * 3600 * 1000);
+    m_refreshTimer->start(int(delay));
+}
+
+// Same request the m.soundcloud.com site makes to renew its one-hour token.
+// The refresh token rotates: the response carries a new one, which replaces it.
+void AuthManager::refreshWebToken()
+{
+    if (m_webRefreshReply || !m_loggedIn || m_refreshToken.isEmpty()) {
+        if (!m_webRefreshReply && m_verifyAfterRefresh) {
+            m_verifyAfterRefresh = false;
+            verifyToken();
+        } else if (!m_webRefreshReply && m_checkAfterRefresh) {
+            m_checkAfterRefresh = false;
+            checkSession();
+        }
+        return;
+    }
+    m_lastTriedRefresh = m_refreshToken;
+    QString clientId = jwtPayload(m_accessToken).value(QStringLiteral("client_id")).toString();
+    if (clientId.isEmpty())
+        clientId = m_settings->clientId();
+
+    QUrlQuery form;
+    form.addQueryItem(QStringLiteral("client_id"), clientId);
+    form.addQueryItem(QStringLiteral("grant_type"), QStringLiteral("refresh_token"));
+    form.addQueryItem(QStringLiteral("refresh_token"), m_refreshToken);
+
+    QNetworkRequest req = tokenRequest();
+    req.setRawHeader("User-Agent", kBrowserUa);
+    m_webRefreshReply = m_nam.post(req, form.toString(QUrl::FullyEncoded).toUtf8());
+    connect(m_webRefreshReply, &QNetworkReply::finished, this, &AuthManager::onWebRefreshReply);
+}
+
+void AuthManager::onWebRefreshReply()
+{
+    QNetworkReply *reply = qobject_cast<QNetworkReply *>(sender());
+    if (!reply)
+        return;
+    reply->deleteLater();
+    if (reply != m_webRefreshReply)
+        return;
+    m_webRefreshReply = nullptr;
+
+    const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    const QJsonObject json = QJsonDocument::fromJson(reply->readAll()).object();
+    const QString access = json.value(QStringLiteral("access_token")).toString();
+
+    if (status == 200 && !access.isEmpty()) {
+        m_accessToken = access;
+        const QString rotated = json.value(QStringLiteral("refresh_token")).toString();
+        if (!rotated.isEmpty())
+            m_refreshToken = rotated;
+        const int expiresIn = json.value(QStringLiteral("expires_in")).toInt();
+        const qint64 jwtExp = jwtExpiryMs(access);
+        m_expiresAt = jwtExp > 0 ? jwtExp
+                    : QDateTime::currentMSecsSinceEpoch()
+                      + qint64(expiresIn > 0 ? expiresIn : 3600) * 1000;
+
+        TokenStore::Token t;
+        t.accessToken = m_accessToken;
+        t.refreshToken = m_refreshToken;
+        t.expiresAt = m_expiresAt;
+        t.tokenType = QStringLiteral("OAuth");
+        t.mode = QStringLiteral("user");
+        m_store->save(t);   // before anything else: the old refresh token is now spent
+        qInfo() << "AuthManager: web token renewed, valid until"
+                << QDateTime::fromMSecsSinceEpoch(m_expiresAt).toString(Qt::ISODate);
+        emit tokenReady(m_accessToken);
+        scheduleWebRefresh();
+    } else if (status == 400 || status == 401) {
+        // refresh token revoked or spent: stop trying, /me or the next sign-in decides
+        qWarning() << "AuthManager: web token renewal rejected" << status;
+        m_refreshToken.clear();
+        TokenStore::Token t;
+        t.accessToken = m_accessToken;
+        t.expiresAt = m_expiresAt;
+        t.tokenType = QStringLiteral("OAuth");
+        t.mode = QStringLiteral("user");
+        m_store->save(t);
+    } else {
+        // offline, bot protection or server error: try again in two minutes
+        qWarning() << "AuthManager: web token renewal failed transiently" << status;
+        m_refreshTimer->start(2 * 60 * 1000);
+    }
+
+    if (m_verifyAfterRefresh) {
+        m_verifyAfterRefresh = false;
+        verifyToken();
+    } else if (m_checkAfterRefresh) {
+        m_checkAfterRefresh = false;
+        checkSession();
+    }
 }
 
 void AuthManager::onAuthorizeFinished()
