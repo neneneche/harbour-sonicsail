@@ -49,6 +49,8 @@ devel-su pkcon install-local harbour-soundsail-*.rpm
 
 Permissions: `Internet`, `Audio`, `Music` (Sailjail).
 
+Older M4A downloads made without the HLS initialization segment may not play. Re-download these tracks; the missing initialization data cannot be recovered from the saved file.
+
 ## Backend
 
 Uses the **public SoundCloud web API** (`api-v2.soundcloud.com`):

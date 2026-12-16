@@ -1,9 +1,11 @@
 #include "downloadmanager.h"
+#include "hlssegments.h"
 #include "../api/apiclient.h"
 
 #include <QStandardPaths>
 #include <QDir>
 #include <QFile>
+#include <QSaveFile>
 #include <QFileInfo>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
@@ -298,39 +300,31 @@ void DownloadManager::downloadHls(const QUrl &playlistUrl, const QString &outPat
     timer.start(60000);
     loop.exec();
 
-    if (reply->error() != QNetworkReply::NoError) {
+    if (!reply->isFinished() || reply->error() != QNetworkReply::NoError) {
         reply->deleteLater();
         finishJob(false, tr("HLS playlist failed"));
         return;
     }
+    const QUrl playlistBase = reply->url();
     const QString playlist = QString::fromUtf8(reply->readAll());
     reply->deleteLater();
 
-    QStringList segs;
-    const QStringList lines = playlist.split(QLatin1Char('\n'));
-    for (const QString &line : lines) {
-        const QString t = line.trimmed();
-        if (t.isEmpty() || t.startsWith(QLatin1Char('#')))
-            continue;
-        segs.append(t.startsWith(QLatin1String("http")) ? t
-                    : playlistUrl.resolved(QUrl(t)).toString());
-    }
-    if (segs.isEmpty()) {
-        finishJob(false, tr("No HLS segments"));
+    const QList<QUrl> segments = HlsSegments::downloadOrder(playlist, playlistBase);
+    if (segments.isEmpty()) {
+        finishJob(false, tr("No supported HLS segments"));
         return;
     }
 
-    QFile out(outPath);
-    if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+    QSaveFile out(outPath);
+    if (!out.open(QIODevice::WriteOnly)) {
         finishJob(false, tr("Cannot write %1").arg(outPath));
         return;
     }
 
     int i = 0;
-    for (const QString &segUrl : segs) {
-        setStatus(tr("Downloading… %1%").arg(100 * i / segs.size()));
-        const QUrl seg(segUrl);
-        QNetworkRequest sreq(seg);
+    for (const QUrl &segment : segments) {
+        setStatus(tr("Downloading… %1%").arg(100 * i / segments.size()));
+        QNetworkRequest sreq(segment);
         sreq.setRawHeader("User-Agent",
                           "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36");
         sreq.setAttribute(QNetworkRequest::FollowRedirectsAttribute, true);
@@ -342,13 +336,19 @@ void DownloadManager::downloadHls(const QUrl &playlistUrl, const QString &outPat
         connect(sr, &QNetworkReply::finished, &el, &QEventLoop::quit);
         t2.start(30000);
         el.exec();
-        if (sr->error() == QNetworkReply::NoError)
-            out.write(sr->readAll());
+        const bool ok = sr->isFinished() && sr->error() == QNetworkReply::NoError;
+        const QByteArray bytes = sr->readAll();
         sr->deleteLater();
+        if (!ok || bytes.isEmpty() || out.write(bytes) != bytes.size()) {
+            finishJob(false, tr("Could not save HLS segment"));
+            return;
+        }
         ++i;
     }
-    out.close();
-
+    if (!out.commit()) {
+        finishJob(false, tr("Could not save download"));
+        return;
+    }
     setStatus(tr("Saved to %1").arg(outPath));
     emit finished(outPath);
     finishJob(true, QString());
