@@ -51,6 +51,9 @@ QVariant TrackModel::data(const QModelIndex &index, int role) const
     case PlaybackCountRole: return m.value(QStringLiteral("playbackCount"));
     case LikesCountRole: return m.value(QStringLiteral("likesCount"));
     case UserFavoriteRole: return m.value(QStringLiteral("userFavorite"));
+    case PlaylistTitleRole: return m.value(QStringLiteral("playlistTitle"));
+    case PlaylistArtistRole: return m.value(QStringLiteral("playlistArtist"));
+    case PlaylistTrackNumberRole: return m.value(QStringLiteral("playlistTrackNumber"));
     default: return QVariant();
     }
 }
@@ -70,7 +73,10 @@ QHash<int, QByteArray> TrackModel::roleNames() const
         { KindRole, "kind" },
         { PlaybackCountRole, "playbackCount" },
         { LikesCountRole, "likesCount" },
-        { UserFavoriteRole, "userFavorite" }
+        { UserFavoriteRole, "userFavorite" },
+        { PlaylistTitleRole, "playlistTitle" },
+        { PlaylistArtistRole, "playlistArtist" },
+        { PlaylistTrackNumberRole, "playlistTrackNumber" }
     };
 }
 
@@ -125,9 +131,13 @@ void TrackModel::requestNextHydrateBatch()
             const QVariantMap m = v.toMap();
             if (m.value(QStringLiteral("placeholder")).toBool()) {
                 const QString id = QString::number(qint64(m.value(QStringLiteral("id")).toDouble()));
-                const QVariantMap t = m_plHydrated.value(id);
-                if (!t.isEmpty())
+                QVariantMap t = m_plHydrated.value(id);
+                if (!t.isEmpty()) {
+                    t.insert(QStringLiteral("playlistTitle"), m.value(QStringLiteral("playlistTitle")));
+                    t.insert(QStringLiteral("playlistArtist"), m.value(QStringLiteral("playlistArtist")));
+                    t.insert(QStringLiteral("playlistTrackNumber"), m.value(QStringLiteral("playlistTrackNumber")));
                     out.append(t);
+                }
             } else {
                 out.append(m);
             }
@@ -370,7 +380,11 @@ void TrackModel::onSuccess(const QString &tag, const QVariantMap &data)
         m_plHydrated.clear();
         QStringList stubIds;
         const QVariantList tracks = data.value(QStringLiteral("tracks")).toList();
-        for (const QVariant &tv : tracks) {
+        const QString playlistTitle = data.value(QStringLiteral("title")).toString();
+        const QString playlistArtist = data.value(QStringLiteral("user")).toMap()
+                .value(QStringLiteral("username")).toString();
+        for (int i = 0; i < tracks.size(); ++i) {
+            const QVariant &tv = tracks.at(i);
             QVariantMap raw = tv.toMap();
             if (raw.contains(QStringLiteral("track")))
                 raw = raw.value(QStringLiteral("track")).toMap();
@@ -378,20 +392,23 @@ void TrackModel::onSuccess(const QString &tag, const QVariantMap &data)
                 continue;
             const bool isStub = raw.value(QStringLiteral("title")).toString().isEmpty()
                     && raw.value(QStringLiteral("permalink_url")).toString().isEmpty();
+            QVariantMap track;
             if (isStub) {
                 const qint64 id = qint64(raw.value(QStringLiteral("id")).toDouble());
                 if (id <= 0)
                     continue;
-                QVariantMap placeholder;
-                placeholder.insert(QStringLiteral("id"), double(id));
-                placeholder.insert(QStringLiteral("placeholder"), true);
-                m_plOrder.append(placeholder);
+                track.insert(QStringLiteral("id"), double(id));
+                track.insert(QStringLiteral("placeholder"), true);
                 const QString sid = QString::number(id);
                 if (!stubIds.contains(sid))
                     stubIds.append(sid);
             } else {
-                m_plOrder.append(JsonParser::trackMap(QJsonObject::fromVariantMap(raw)));
+                track = JsonParser::trackMap(QJsonObject::fromVariantMap(raw));
             }
+            track.insert(QStringLiteral("playlistTitle"), playlistTitle);
+            track.insert(QStringLiteral("playlistArtist"), playlistArtist);
+            track.insert(QStringLiteral("playlistTrackNumber"), i + 1);
+            m_plOrder.append(track);
         }
 
         // legacy shapes without tracks[] — plain collection parse

@@ -126,8 +126,14 @@ Page {
             if (tag !== "follow-resolve")
                 return
             // `data` is a normalized track map (same shape as list items)
-            if (data && data.title !== undefined)
+            if (data && data.title !== undefined) {
+                if (trackData && trackData.playlistTrackNumber) {
+                    data.playlistTitle = trackData.playlistTitle
+                    data.playlistArtist = trackData.playlistArtist
+                    data.playlistTrackNumber = trackData.playlistTrackNumber
+                }
                 trackData = data
+            }
             var fid = String(data && data.userId !== undefined ? data.userId : "0")
             if (fid === "0" && data && data.user && data.user.id)
                 fid = String(data.user.id)

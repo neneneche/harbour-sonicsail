@@ -7,6 +7,8 @@
 #include <QVariantList>
 #include <QSet>
 
+#include "audiotags.h"
+
 class ApiClient;
 
 class DownloadManager : public QObject
@@ -42,6 +44,7 @@ private:
         QString id;
         QString baseName;
         bool toMusic = true;
+        QVariantMap track;
     };
 
     void setStatus(const QString &s);
@@ -49,6 +52,8 @@ private:
     void startDownload(const QUrl &url, const QString &baseName, bool toMusic);
     void downloadHls(const QUrl &playlistUrl, const QString &outPath);
     void resolveAndDownload(const QString &trackId, const QString &baseName, bool toMusic);
+    void collectTags(const QVariantMap &data);
+    void finishDownload(const QString &path);
     void enqueue(const Job &job);
     void processNext();
     void finishJob(bool ok, const QString &message);
@@ -64,4 +69,7 @@ private:
     QSet<QString> m_doneIds;
     QSet<QString> m_activeIds;
     QString m_currentId;
+    QVariantMap m_track;
+    AudioTags::Metadata m_tags;
+    QUrl m_artworkUrl;
 };

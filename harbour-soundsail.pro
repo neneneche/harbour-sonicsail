@@ -19,6 +19,8 @@ SOURCES += \
     src/util/settings.cpp \
     src/util/coverimageprovider.cpp \
     src/util/downloadmanager.cpp \
+    src/util/audiotags.cpp \
+    src/util/hlssegments.cpp \
     src/util/mpriscontroller.cpp
 
 HEADERS += \
@@ -36,6 +38,8 @@ HEADERS += \
     src/util/settings.h \
     src/util/coverimageprovider.h \
     src/util/downloadmanager.h \
+    src/util/audiotags.h \
+    src/util/hlssegments.h \
     src/util/mpriscontroller.h
 
 OTHER_FILES += \

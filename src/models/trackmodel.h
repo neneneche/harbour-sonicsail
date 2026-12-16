@@ -30,7 +30,10 @@ public:
         KindRole,
         PlaybackCountRole,
         LikesCountRole,
-        UserFavoriteRole
+        UserFavoriteRole,
+        PlaylistTitleRole,
+        PlaylistArtistRole,
+        PlaylistTrackNumberRole
     };
 
     explicit TrackModel(ApiClient *api, QObject *parent = nullptr);

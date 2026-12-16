@@ -13,7 +13,7 @@ SoundCloud client for **Sailfish OS**.
 - Now playing with seek, **shuffle**, **repeat** (off / all / one)
 - Long-press on a track: open, play next, like / unlike, download
 - **MPRIS** lock-screen / system media controls
-- Download tracks to `Music/Soundsail/` (or app cache)
+- Download tracks to `Music/Soundsail/` (or app cache), with embedded tags for MP3 and supported M4A streams
 - optional: **Auto-download** played tracks after 60%
 
 ## Screenshots
@@ -48,6 +48,21 @@ devel-su pkcon install-local harbour-soundsail-*.rpm
 ```
 
 Permissions: `Internet`, `Audio`, `Music` (Sailjail).
+
+## Download metadata
+
+Supported MP3 downloads get ID3v2.4 tags; supported M4A/MP4 downloads get MP4 metadata. Tags include title, artist, album artist, genre, date, and the SoundCloud permalink, plus album and track number when known. A playlist supplies album context if publisher album metadata is absent. JPEG cover art is embedded when the artwork is available. If tagging fails, the downloaded audio remains unchanged.
+
+Ogg/Opus/Vorbis, raw AAC and MPEG-TS are not tagged. Older HLS M4A downloads may be missing their MP4 initialization data and cannot be safely retagged; re-download them to pick up that data when the stream provides it. There is no bulk retag action.
+
+To test the writers with generated audio (requires Python 3, FFmpeg and ffprobe):
+
+```bash
+mkdir -p build-hls build-tags
+(cd build-hls && qmake ../tests/hlssegments.pro && make)
+(cd build-tags && qmake ../tests/audiotags.pro && make)
+python3 tests/test_audiotags.py build-tags/audiotags-test build-hls/hlssegments-test
+```
 
 ## Backend
 
